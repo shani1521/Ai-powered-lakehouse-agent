@@ -1,4 +1,6 @@
 import os
+import time
+
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -10,11 +12,15 @@ class AirflowAPIError(RuntimeError):
 
 
 class AirflowClient:
+
     def __init__(self):
         self.base_url = os.environ["AIRFLOW_API_URL"].rstrip("/")
         self.username = os.environ["AIRFLOW_API_USERNAME"]
         self.password = os.environ["AIRFLOW_API_PASSWORD"]
+
         self.timeout = 30
+        self.retry_attempts = 3
+        self.retry_backoff_seconds = 1
 
     def _get_token(self):
         response = requests.post(
@@ -28,34 +34,71 @@ class AirflowClient:
 
         if response.status_code != 201:
             raise AirflowAPIError(
-                f"Airflow authentication failed: " f"HTTP {response.status_code}"
+                f"Airflow authentication failed: HTTP {response.status_code}"
             )
 
         return response.json()["access_token"]
 
     def _request(self, method, endpoint, **kwargs):
-        token = self._get_token()
+        method = method.upper()
+        attempts = self.retry_attempts if method == "GET" else 1
 
         headers = kwargs.pop("headers", {})
-        headers["Authorization"] = f"Bearer {token}"
 
-        response = requests.request(
-            method,
-            f"{self.base_url}{endpoint}",
-            headers=headers,
-            timeout=self.timeout,
-            **kwargs,
-        )
+        for attempt in range(attempts):
+            try:
+                token = self._get_token()
 
-        if not response.ok:
-            raise AirflowAPIError(
-                f"Airflow API request failed: "
-                f"{method} {endpoint} "
-                f"returned HTTP {response.status_code}: "
-                f"{response.text[:500]}"
-            )
+                request_headers = dict(headers)
+                request_headers["Authorization"] = f"Bearer {token}"
 
-        return response.json() if response.content else {}
+                response = requests.request(
+                    method,
+                    f"{self.base_url}{endpoint}",
+                    headers=request_headers,
+                    timeout=self.timeout,
+                    **kwargs,
+                )
+
+                if method == "GET" and response.status_code >= 500:
+                    if attempt < attempts - 1:
+                        delay = self.retry_backoff_seconds * (2**attempt)
+                        print(
+                            f"Airflow returned HTTP {response.status_code}. "
+                            f"Retrying in {delay} seconds "
+                            f"(attempt {attempt + 2}/{attempts})."
+                        )
+                        time.sleep(delay)
+                        continue
+
+                if not response.ok:
+                    raise AirflowAPIError(
+                        f"Airflow API request failed: "
+                        f"{method} {endpoint} "
+                        f"returned HTTP {response.status_code}: "
+                        f"{response.text[:500]}"
+                    )
+
+                return response.json() if response.content else {}
+
+            except requests.exceptions.RequestException as exc:
+                if method != "GET" or attempt >= attempts - 1:
+                    if method == "GET":
+                        raise AirflowAPIError(
+                            f"Airflow connection failed after "
+                            f"{attempt + 1} attempt(s): {exc}"
+                        ) from exc
+                    raise
+
+                delay = self.retry_backoff_seconds * (2**attempt)
+                print(
+                    f"Temporary Airflow connection error. "
+                    f"Retrying in {delay} seconds "
+                    f"(attempt {attempt + 2}/{attempts})."
+                )
+                time.sleep(delay)
+
+        raise AirflowAPIError("Airflow request failed after all retry attempts.")
 
     def list_dags(self, limit=100):
         response = self._request(

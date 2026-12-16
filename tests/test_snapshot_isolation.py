@@ -2,6 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 import shutil
+import tempfile
 
 from agent.tools.inspect_tool import calculate_file_hash
 from agent.tools.pipeline_executor import run_generated_pipeline
@@ -15,9 +16,7 @@ def main():
         input_path = root / "customers.csv"
 
         input_path.write_text(
-            "customer_id,name,age,country\n"
-            "1,Ali,25,Belgium\n"
-            "2,John,30,Germany\n",
+            "customer_id,name,age,country\n" "1,Ali,25,Belgium\n" "2,John,30,Germany\n",
             encoding="utf-8",
         )
 
@@ -29,12 +28,8 @@ def main():
             "input_file": "customers.csv",
             "source_format": "csv",
             "layers": {
-                "bronze": {
-                    "operations": ["read_csv", "write_bronze"]
-                },
-                "silver": {
-                    "operations": ["write_silver"]
-                },
+                "bronze": {"operations": ["read_csv", "write_bronze"]},
+                "silver": {"operations": ["write_silver"]},
                 "gold": {
                     "operations": [
                         {
@@ -55,25 +50,34 @@ def main():
             },
         }
 
+        created_snapshots = []
+        original_temp_directory = tempfile.TemporaryDirectory
+
+        def track_snapshot(*args, **kwargs):
+            snapshot = original_temp_directory(*args, **kwargs)
+            created_snapshots.append(Path(snapshot.name))
+            return snapshot
+
         original_copy = shutil.copy2
 
         def copy_then_modify_original(source, destination, *args, **kwargs):
-            result = original_copy(
-                source, destination, *args, **kwargs
-            )
+            result = original_copy(source, destination, *args, **kwargs)
 
-            # Modify the original after the snapshot has been copied.
             Path(source).write_text(
-                "customer_id,name,age,country\n"
-                "99,Changed,99,ChangedCountry\n",
+                "customer_id,name,age,country\n" "99,Changed,99,ChangedCountry\n",
                 encoding="utf-8",
             )
-
             return result
 
-        with patch(
-            "agent.tools.pipeline_executor.shutil.copy2",
-            side_effect=copy_then_modify_original,
+        with (
+            patch(
+                "agent.tools.pipeline_executor.tempfile.TemporaryDirectory",
+                side_effect=track_snapshot,
+            ),
+            patch(
+                "agent.tools.pipeline_executor.shutil.copy2",
+                side_effect=copy_then_modify_original,
+            ),
         ):
             result = run_generated_pipeline(
                 input_path=inspected_path,
@@ -86,24 +90,24 @@ def main():
         print("\n========== SNAPSHOT EXECUTION RESULT ==========")
         print(result)
 
-        assert result.get("status") == "SUCCESS", (
-            f"Snapshot execution failed: {result}"
-        )
-
+        assert result.get("status") == "SUCCESS", f"Snapshot execution failed: {result}"
         assert result.get("snapshot_verified") is True
+        assert len(created_snapshots) == 1
 
-        print("\nPASSED: Original file modification did not prevent snapshot execution.")
+        assert not created_snapshots[
+            0
+        ].exists(), "Snapshot directory was not cleaned after successful execution."
 
-        # Verify Spark processed the original snapshot, not changed input.
+        print("PASSED: Original file modification did not prevent snapshot execution.")
+        print("PASSED: Temporary snapshot was deleted after success.")
+
         gold_path = Path(result["gold_path"])
-
         assert gold_path.exists(), "Gold output was not created."
 
         from pyspark.sql import SparkSession
 
         spark = (
-            SparkSession.builder
-            .appName("SnapshotIsolationVerification")
+            SparkSession.builder.appName("SnapshotIsolationVerification")
             .master("local[2]")
             .getOrCreate()
         )
@@ -112,8 +116,7 @@ def main():
             gold_df = spark.read.parquet(str(gold_path))
 
             actual_rows = {
-                row["country"]: row["total_customers"]
-                for row in gold_df.collect()
+                row["country"]: row["total_customers"] for row in gold_df.collect()
             }
 
             expected_rows = {
@@ -131,6 +134,7 @@ def main():
 
         finally:
             spark.stop()
+
 
 if __name__ == "__main__":
     main()
