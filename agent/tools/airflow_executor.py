@@ -24,6 +24,42 @@ def _safe_identifier(value):
     return result[:100]
 
 
+def _extract_data_quality_report(log_response):
+    """Extract the structured data quality report from Airflow task logs."""
+    if not isinstance(log_response, dict):
+        return None
+
+    content = log_response.get("content", [])
+
+    if not isinstance(content, list):
+        return None
+
+    marker = "LAKEHOUSE_DATA_QUALITY_RESULT="
+
+    for item in content:
+        if isinstance(item, str):
+            log_line = item
+        elif isinstance(item, dict):
+            log_line = item.get("event", "")
+        else:
+            continue
+
+        if not isinstance(log_line, str) or marker not in log_line:
+            continue
+
+        payload = log_line.split(marker, 1)[1].strip()
+
+        try:
+            report = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+
+        if isinstance(report, dict):
+            return report
+
+    return None
+
+
 def execute_via_airflow(
     input_path,
     specification,
@@ -96,35 +132,53 @@ def execute_via_airflow(
 
             print(f"Airflow execution state: {state}")
 
-            if state == "success":
-                dataset_name = _safe_identifier(PurePath(input_path).stem)
+            if state in ("success", "failed", "canceled"):
+                quality_report = None
 
-                prefix = f"{dataset_name}_{_safe_identifier(run_id)}"
+                try:
+                    task_logs = client.get_task_logs(
+                        DAG_ID,
+                        dag_run_id,
+                        "execute_lakehouse_pipeline",
+                    )
+                    quality_report = _extract_data_quality_report(task_logs)
+                except Exception as log_error:
+                    print(
+                        "Warning: Could not retrieve data quality report: "
+                        f"{log_error}"
+                    )
 
-                return {
-                    "status": "SUCCESS",
-                    "message": "Airflow and Spark pipeline completed successfully.",
-                    "run_id": run_id,
-                    "dag_id": DAG_ID,
-                    "dag_run_id": dag_run_id,
-                    "input_path": staging["hdfs_path"],
-                    "input_sha256": staging["sha256"],
-                    "airflow_state": state,
-                    "bronze_path": f"lakehouse.default.bronze_{prefix}",
-                    "silver_path": f"lakehouse.default.silver_{prefix}",
-                    "gold_path": f"lakehouse.default.gold_{prefix}",
-                }
+                if state == "success":
+                    dataset_name = _safe_identifier(PurePath(input_path).stem)
 
-            if state in ("failed", "canceled"):
-                return {
-                    "status": "FAILED",
-                    "message": f"Airflow pipeline finished with state: {state}",
-                    "run_id": run_id,
-                    "dag_id": DAG_ID,
-                    "dag_run_id": dag_run_id,
-                    "input_path": staging["hdfs_path"],
-                    "airflow_state": state,
-                }
+                    prefix = f"{dataset_name}_{_safe_identifier(run_id)}"
+
+                    return {
+                        "status": "SUCCESS",
+                        "message": "Airflow and Spark pipeline completed successfully.",
+                        "run_id": run_id,
+                        "dag_id": DAG_ID,
+                        "dag_run_id": dag_run_id,
+                        "input_path": staging["hdfs_path"],
+                        "input_sha256": staging["sha256"],
+                        "airflow_state": state,
+                        "bronze_path": f"lakehouse.default.bronze_{prefix}",
+                        "silver_path": f"lakehouse.default.silver_{prefix}",
+                        "gold_path": f"lakehouse.default.gold_{prefix}",
+                        "data_quality_report": quality_report,
+                    }
+
+                if state in ("failed", "canceled"):
+                    return {
+                        "status": "FAILED",
+                        "message": f"Airflow pipeline finished with state: {state}",
+                        "run_id": run_id,
+                        "dag_id": DAG_ID,
+                        "dag_run_id": dag_run_id,
+                        "input_path": staging["hdfs_path"],
+                        "airflow_state": state,
+                        "data_quality_report": quality_report,
+                    }
 
             time.sleep(poll_interval)
 

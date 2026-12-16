@@ -7,6 +7,7 @@ from pathlib import PurePosixPath
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
+from pipeline.medallion.data_quality import run_data_quality_checks
 from pipeline.medallion.transformations import (
     remove_duplicates,
     remove_nulls,
@@ -277,9 +278,36 @@ def main():
 
         print(f"Bronze table: {bronze_table}")
 
-        print("\n========== SILVER ==========")
+        print("\n========== DATA QUALITY ==========")
 
+        quality_report = None
         silver_df = spark.table(bronze_table)
+
+        quality_config = specification.get("data_quality")
+
+        if quality_config is not None:
+            silver_df, quality_report = run_data_quality_checks(
+                silver_df,
+                required_columns=quality_config.get("required_columns", []),
+                numeric_ranges=quality_config.get("numeric_ranges", {}),
+                max_rejected_percentage=quality_config.get(
+                    "max_rejected_percentage", 0.0
+                ),
+            )
+
+            print("LAKEHOUSE_DATA_QUALITY_RESULT=" + json.dumps(quality_report))
+
+            if quality_report["status"] != "PASSED":
+                raise RuntimeError(
+                    "Data quality threshold failed. "
+                    f"Rejected {quality_report['rejected_percentage']}% of rows; "
+                    f"maximum allowed is "
+                    f"{quality_report['max_rejected_percentage']}%."
+                )
+        else:
+            print("No data quality configuration supplied. Skipping checks.")
+
+        print("\n========== SILVER ==========")
 
         silver_df = execute_silver(
             silver_df,
@@ -317,6 +345,7 @@ def main():
             "bronze_table": bronze_table,
             "silver_table": silver_table,
             "gold_table": gold_table,
+            "data_quality_report": quality_report,
         }
 
         print("\n========== PIPELINE RESULT ==========")

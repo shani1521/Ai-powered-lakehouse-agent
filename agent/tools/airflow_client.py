@@ -139,3 +139,25 @@ class AirflowClient:
             f"/api/v2/dags/{quote(dag_id, safe='')}"
             f"/dagRuns/{quote(dag_run_id, safe='')}",
         )
+
+    def get_task_logs(
+        self,
+        dag_id,
+        dag_run_id,
+        task_id,
+        try_number=1,
+    ):
+        """Retrieve logs for a specific Airflow task attempt."""
+        endpoint = (
+            f"/api/v2/dags/{quote(dag_id, safe='')}"
+            f"/dagRuns/{quote(dag_run_id, safe='')}"
+            f"/taskInstances/{quote(task_id, safe='')}"
+            f"/logs/{try_number}"
+        )
+
+        response = self._request("GET", endpoint)
+
+        if not isinstance(response, dict):
+            raise AirflowAPIError("Invalid Airflow task log response.")
+
+        return response

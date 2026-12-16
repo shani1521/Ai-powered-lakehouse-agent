@@ -1,7 +1,9 @@
+import json
 import unittest
 from unittest.mock import patch
 
 from agent.tools.airflow_executor import execute_via_airflow
+from agent.tools.airflow_executor import _extract_data_quality_report
 
 VALID_SPEC = {
     "pipeline_name": "generic_employee_pipeline",
@@ -143,6 +145,70 @@ class TestAirflowExecutor(unittest.TestCase):
         self.assertEqual(result["airflow_state"], "timeout")
 
         print("PASS: Airflow timeout is handled.")
+
+
+class TestDataQualityLogExtraction(unittest.TestCase):
+
+    def test_extract_valid_data_quality_report(self):
+        expected = {
+            "status": "PASSED",
+            "total_rows": 7,
+            "valid_rows": 4,
+            "rejected_rows": 3,
+            "rejected_percentage": 42.86,
+        }
+
+        response = {
+            "content": [
+                "Spark job started",
+                "Processing Bronze layer",
+                "LAKEHOUSE_DATA_QUALITY_RESULT=" + json.dumps(expected),
+                "Processing completed",
+            ]
+        }
+
+        result = _extract_data_quality_report(response)
+
+        self.assertEqual(result, expected)
+
+    def test_missing_quality_report_returns_none(self):
+        response = {
+            "content": [
+                "Spark job started",
+                "Processing completed",
+            ]
+        }
+
+        self.assertIsNone(_extract_data_quality_report(response))
+
+    def test_invalid_quality_json_returns_none(self):
+        response = {"content": ["LAKEHOUSE_DATA_QUALITY_RESULT={invalid-json}"]}
+
+        self.assertIsNone(_extract_data_quality_report(response))
+
+    def test_extract_report_from_airflow_structured_logs(self):
+        expected = {
+            "status": "FAILED",
+            "total_rows": 7,
+            "valid_rows": 4,
+            "rejected_rows": 3,
+            "rejected_percentage": 42.86,
+        }
+
+        response = {
+            "content": [
+                {"event": "Spark job started"},
+                {
+                    "event": "LAKEHOUSE_DATA_QUALITY_RESULT=" + json.dumps(expected),
+                    "level": "info",
+                },
+                {"event": "Spark job failed"},
+            ]
+        }
+
+        result = _extract_data_quality_report(response)
+
+        self.assertEqual(result, expected)
 
 
 if __name__ == "__main__":

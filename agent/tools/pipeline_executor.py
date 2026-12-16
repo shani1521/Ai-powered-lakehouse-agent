@@ -2,25 +2,27 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import uuid
 
+from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
-
-from agent.tools.inspect_tool import calculate_file_hash
 
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
+
+from agent.tools.inspect_tool import calculate_file_hash
+from agent.tools.execution_logger import write_execution_log
+from agent.tools.generic_executor import execute_silver_operations
+from agent.tools.pipeline_validator import validate_pipeline_spec
 
 from ingestion.reader import read_file
 
 from pipeline.medallion.bronze import write_bronze
 from pipeline.medallion.silver import write_silver
 from pipeline.medallion.gold import write_gold
-
 from pipeline.medallion.transformations import aggregate_data
-
-from agent.tools.generic_executor import execute_silver_operations
-from agent.tools.pipeline_validator import validate_pipeline_spec
+from pipeline.medallion.data_quality import run_data_quality_checks
 
 
 def validate_input_path(
@@ -80,7 +82,7 @@ def validate_input_path(
     return None
 
 
-def run_generated_pipeline(
+def _run_generated_pipeline(
     input_path: str,
     specification: dict,
     approved: bool = False,
@@ -96,6 +98,7 @@ def run_generated_pipeline(
     - Input path verification
     - SHA-256 integrity verification
     - Verified temporary input snapshot
+    - Optional data quality validation and reporting
     - Dynamic Bronze, Silver and Gold execution
     - Unique versioned output directories
     - Atomic successful-run manifest publication
@@ -110,6 +113,10 @@ def run_generated_pipeline(
 
     spark = None
     snapshot_directory = None
+    run_id = uuid.uuid4().hex
+    snapshot_verified = False
+    quality_report = None
+    quality_report_path = None
 
     try:
         # 1. VALIDATION AND SETUP
@@ -122,6 +129,7 @@ def run_generated_pipeline(
                 "execution_mode": "DYNAMIC",
                 "message": "Pipeline specification failed validation.",
                 "validation": validation,
+                "run_id": run_id,
             }
 
         input_error = validate_input_path(
@@ -135,6 +143,7 @@ def run_generated_pipeline(
                 "status": "BLOCKED",
                 "execution_mode": "DYNAMIC",
                 "message": input_error,
+                "run_id": run_id,
             }
 
         if not isinstance(inspected_sha256, str) or not inspected_sha256:
@@ -144,6 +153,7 @@ def run_generated_pipeline(
                 "message": (
                     "Execution requires the original inspection SHA-256 fingerprint."
                 ),
+                "run_id": run_id,
             }
 
         input_file = Path(input_path).resolve(strict=True)
@@ -160,6 +170,7 @@ def run_generated_pipeline(
                     "Input file integrity check failed: "
                     "file contents have changed since inspection."
                 ),
+                "run_id": run_id,
             }
 
         print("\n========== INPUT INTEGRITY VERIFICATION ==========")
@@ -180,7 +191,11 @@ def run_generated_pipeline(
                 "status": "BLOCKED",
                 "execution_mode": "DYNAMIC",
                 "message": "Input snapshot integrity check failed.",
+                "run_id": run_id,
+                "snapshot_verified": False,
             }
+
+        snapshot_verified = True
 
         print("Verified input snapshot created successfully.")
         print("Snapshot SHA-256 matches original inspection.")
@@ -192,8 +207,6 @@ def run_generated_pipeline(
         dataset_name = input_file.stem
 
         output_root = Path("data/output")
-
-        run_id = uuid.uuid4().hex
 
         run_root = output_root / "runs" / dataset_name / f"run_{run_id}"
 
@@ -256,7 +269,67 @@ def run_generated_pipeline(
 
         df = spark.read.parquet(bronze_path)
 
-        # 7. SILVER LAYER
+        # 7. OPTIONAL DATA QUALITY VALIDATION
+
+        if "data_quality" in specification:
+            print("\n========== DATA QUALITY VALIDATION ==========")
+
+            quality_config = specification["data_quality"]
+
+            if not isinstance(quality_config, dict):
+                raise ValueError("data_quality configuration must be a dictionary.")
+
+            allowed_quality_keys = {
+                "required_columns",
+                "numeric_ranges",
+                "max_rejected_percentage",
+            }
+
+            unexpected_keys = set(quality_config.keys()) - allowed_quality_keys
+
+            if unexpected_keys:
+                raise ValueError(
+                    "Unsupported data quality settings: " f"{sorted(unexpected_keys)}"
+                )
+
+            df, quality_report = run_data_quality_checks(
+                df,
+                required_columns=quality_config.get("required_columns", []),
+                numeric_ranges=quality_config.get("numeric_ranges", {}),
+                max_rejected_percentage=quality_config.get(
+                    "max_rejected_percentage", 0.0
+                ),
+            )
+
+            quality_report_path = str(run_root / "data_quality_report.json")
+
+            Path(quality_report_path).parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            with open(
+                quality_report_path,
+                "w",
+                encoding="utf-8",
+            ) as file:
+                json.dump(
+                    quality_report,
+                    file,
+                    indent=4,
+                )
+
+            print(f"Data quality report saved: {quality_report_path}")
+
+            if quality_report.get("status") != "PASSED":
+                raise ValueError(
+                    "Data quality threshold exceeded. "
+                    f"Rejected {quality_report.get('rejected_percentage')}% "
+                    "of input rows; maximum allowed is "
+                    f"{quality_report.get('max_rejected_percentage')}%."
+                )
+
+        # 8. SILVER LAYER
 
         print("\n========== DYNAMIC SILVER EXECUTION ==========")
 
@@ -319,7 +392,7 @@ def run_generated_pipeline(
 
         df = spark.read.parquet(silver_path)
 
-        # 8. GOLD LAYER
+        # 9. GOLD LAYER
 
         print("\n========== DYNAMIC GOLD EXECUTION ==========")
 
@@ -385,12 +458,15 @@ def run_generated_pipeline(
         if not gold_written:
             raise ValueError("Gold layer was not written.")
 
-        # 9. PUBLISH SUCCESSFUL RUN
+        # 10. PUBLISH SUCCESSFUL RUN
 
         print("\n========== PUBLISHING PIPELINE RUN ==========")
 
         current_directory = output_root / "current"
-        current_directory.mkdir(parents=True, exist_ok=True)
+        current_directory.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
 
         manifest_path = current_directory / f"{dataset_name}.json"
 
@@ -402,6 +478,10 @@ def run_generated_pipeline(
             "bronze_path": bronze_path,
             "silver_path": silver_path,
             "gold_path": gold_path,
+            "data_quality_report_path": quality_report_path,
+            "data_quality_status": (
+                quality_report.get("status") if quality_report else None
+            ),
             "status": "SUCCESS",
         }
 
@@ -411,12 +491,19 @@ def run_generated_pipeline(
                 "w",
                 encoding="utf-8",
             ) as file:
-                json.dump(manifest, file, indent=4)
+                json.dump(
+                    manifest,
+                    file,
+                    indent=4,
+                )
                 file.flush()
                 os.fsync(file.fileno())
 
             # Atomically replace the active-run manifest.
-            os.replace(temporary_manifest, manifest_path)
+            os.replace(
+                temporary_manifest,
+                manifest_path,
+            )
 
         finally:
             # Remove an unfinished temporary manifest if publication fails.
@@ -425,7 +512,7 @@ def run_generated_pipeline(
 
         print(f"Published successful run: {run_id}")
 
-        # 10. SUCCESS
+        # 11. SUCCESS
 
         print("\n========== DYNAMIC PIPELINE COMPLETED ==========")
 
@@ -433,13 +520,15 @@ def run_generated_pipeline(
             "status": "SUCCESS",
             "execution_mode": "DYNAMIC",
             "input_path": str(input_file),
-            "snapshot_verified": True,
+            "snapshot_verified": snapshot_verified,
             "pipeline_name": specification.get("pipeline_name"),
             "run_id": run_id,
             "bronze_path": bronze_path,
             "silver_path": silver_path,
             "gold_path": gold_path,
             "manifest_path": str(manifest_path),
+            "data_quality_report": quality_report,
+            "data_quality_report_path": quality_report_path,
             "message": "Generated pipeline executed successfully.",
         }
 
@@ -447,6 +536,10 @@ def run_generated_pipeline(
         return {
             "status": "FAILED",
             "execution_mode": "DYNAMIC",
+            "run_id": run_id,
+            "snapshot_verified": snapshot_verified,
+            "data_quality_report": quality_report,
+            "data_quality_report_path": quality_report_path,
             "message": str(error),
         }
 
@@ -456,3 +549,118 @@ def run_generated_pipeline(
 
         if snapshot_directory is not None:
             snapshot_directory.cleanup()
+
+
+def run_generated_pipeline(
+    input_path: str,
+    specification: dict,
+    approved: bool = False,
+    inspected_path: str | None = None,
+    inspected_sha256: str | None = None,
+    log_directory: str | Path | None = None,
+) -> dict:
+    """
+    Run the existing pipeline executor and persist an execution record.
+    """
+
+    started_at = datetime.now(timezone.utc)
+    start_time = time.monotonic()
+
+    try:
+        result = _run_generated_pipeline(
+            input_path=input_path,
+            specification=specification,
+            approved=approved,
+            inspected_path=inspected_path,
+            inspected_sha256=inspected_sha256,
+        )
+
+    except Exception as error:
+        result = {
+            "status": "FAILED",
+            "execution_mode": "DYNAMIC",
+            "message": str(error),
+        }
+
+    finished_at = datetime.now(timezone.utc)
+    duration_seconds = round(
+        time.monotonic() - start_time,
+        4,
+    )
+
+    run_id = result.get("run_id") or uuid.uuid4().hex
+    result["run_id"] = run_id
+
+    status = result.get("status", "UNKNOWN")
+
+    if status == "SUCCESS":
+        layer_status = {
+            "bronze": "SUCCESS",
+            "silver": "SUCCESS",
+            "gold": "SUCCESS",
+        }
+    else:
+        layer_status = {
+            "bronze": "UNKNOWN",
+            "silver": "UNKNOWN",
+            "gold": "UNKNOWN",
+        }
+
+    record = {
+        "pipeline_name": (
+            specification.get("pipeline_name")
+            if isinstance(specification, dict)
+            else None
+        ),
+        "status": status,
+        "started_at": started_at.isoformat(),
+        "finished_at": finished_at.isoformat(),
+        "duration_seconds": duration_seconds,
+        "input_path": input_path,
+        "input_sha256": inspected_sha256,
+        "snapshot_verified": result.get("snapshot_verified", False),
+        "layers": layer_status,
+        "bronze_path": result.get("bronze_path"),
+        "silver_path": result.get("silver_path"),
+        "gold_path": result.get("gold_path"),
+        "manifest_path": result.get("manifest_path"),
+        "data_quality_report": result.get("data_quality_report"),
+        "data_quality_report_path": result.get("data_quality_report_path"),
+        "message": result.get("message"),
+    }
+
+    if (
+        status == "FAILED"
+        and isinstance(result.get("data_quality_report"), dict)
+        and result["data_quality_report"].get("status") == "FAILED"
+    ):
+        record["failure_stage"] = "data_quality"
+
+    elif status == "FAILED":
+        record["failure_stage"] = "pipeline_execution"
+
+    elif status == "BLOCKED":
+        record["failure_stage"] = "approval_or_validation"
+
+    try:
+        if log_directory is None:
+            log_path = write_execution_log(
+                run_id=run_id,
+                record=record,
+            )
+        else:
+            log_path = write_execution_log(
+                run_id=run_id,
+                record=record,
+                log_directory=log_directory,
+            )
+
+        result["execution_log_path"] = log_path
+
+    except Exception as logging_error:
+        result["logging_error"] = str(logging_error)
+        print(f"WARNING: Could not save execution log: {logging_error}")
+
+    result["duration_seconds"] = duration_seconds
+
+    return result

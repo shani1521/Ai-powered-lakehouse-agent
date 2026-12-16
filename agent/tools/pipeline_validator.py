@@ -17,6 +17,75 @@ GENERIC_SILVER_OPERATIONS = {
 SUPPORTED_AGGREGATIONS = {"count", "sum", "avg", "min", "max"}
 
 
+def validate_data_quality_config(config):
+    if not isinstance(config, dict):
+        return ["data_quality must be a dictionary."]
+
+    errors = []
+    allowed_keys = {
+        "required_columns",
+        "numeric_ranges",
+        "max_rejected_percentage",
+    }
+
+    unexpected_keys = set(config) - allowed_keys
+    for key in unexpected_keys:
+        errors.append(f"Unsupported data_quality setting: {key}")
+
+    required_columns = config.get("required_columns", [])
+    if not isinstance(required_columns, list) or any(
+        not isinstance(column, str) or not column.strip() for column in required_columns
+    ):
+        errors.append(
+            "data_quality required_columns must be a list of non-empty strings."
+        )
+
+    elif len(required_columns) != len(set(required_columns)):
+        errors.append("data_quality required_columns must not contain duplicates.")
+
+    numeric_ranges = config.get("numeric_ranges", {})
+    if not isinstance(numeric_ranges, dict):
+        errors.append("data_quality numeric_ranges must be a dictionary.")
+    else:
+        for column, limits in numeric_ranges.items():
+            if not isinstance(column, str) or not column.strip():
+                errors.append("Numeric range column names must be non-empty strings.")
+                continue
+
+            if not isinstance(limits, dict):
+                errors.append(f"Numeric range for {column} must be a dictionary.")
+                continue
+
+            minimum = limits.get("minimum")
+            maximum = limits.get("maximum")
+
+            if isinstance(minimum, bool) or not isinstance(minimum, (int, float)):
+                errors.append(f"{column} minimum must be numeric.")
+
+            if isinstance(maximum, bool) or not isinstance(maximum, (int, float)):
+                errors.append(f"{column} maximum must be numeric.")
+
+            if (
+                isinstance(minimum, (int, float))
+                and not isinstance(minimum, bool)
+                and isinstance(maximum, (int, float))
+                and not isinstance(maximum, bool)
+                and minimum > maximum
+            ):
+                errors.append(f"Minimum cannot exceed maximum for {column}.")
+
+    threshold = config.get("max_rejected_percentage", 0.0)
+
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not 0 <= threshold <= 100
+    ):
+        errors.append("data_quality max_rejected_percentage must be between 0 and 100.")
+
+    return errors
+
+
 def validate_silver_parameters(name, parameters):
     if not isinstance(parameters, dict):
         return [f"Parameters for {name} must be a dictionary."]
@@ -130,6 +199,9 @@ def validate_pipeline_spec(specification: dict) -> dict:
     for field in required_fields:
         if field not in specification:
             errors.append(f"Missing required field: {field}")
+
+    if "data_quality" in specification:
+        errors.extend(validate_data_quality_config(specification["data_quality"]))
 
     if errors:
         return {"status": "FAILED", "errors": errors}
