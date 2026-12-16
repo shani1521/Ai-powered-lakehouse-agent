@@ -32,3 +32,12 @@ warehouse/
 
 # Temporary files
 .tmp/
+
+# Local IDE settings
+.vscode/
+
+# Airflow runtime logs
+orchestration/logs/
+
+# Local environment and runtime files
+.env

@@ -59,7 +59,8 @@ def get_profile_columns(profile_data: dict) -> dict:
     profile = profile_data.get("profile", {})
 
     if isinstance(profile, dict):
-        return profile.get("columns", {})
+        columns = profile.get("columns", {})
+        return columns if isinstance(columns, dict) else {}
 
     return {}
 
@@ -109,6 +110,28 @@ def find_column_in_text(text: str, available_columns: list):
     return None
 
 
+def get_numeric_type(data_type: str) -> bool:
+    """Return whether a Spark/profile data type is numeric."""
+
+    normalized_type = str(data_type).lower().strip()
+
+    numeric_types = {
+        "byte",
+        "short",
+        "smallint",
+        "tinyint",
+        "int",
+        "integer",
+        "bigint",
+        "long",
+        "float",
+        "double",
+        "decimal",
+    }
+
+    return normalized_type in numeric_types or normalized_type.startswith("decimal(")
+
+
 # =========================================================
 # SILVER REQUIREMENT GENERATION
 # =========================================================
@@ -143,9 +166,12 @@ def enforce_explicit_requirements(
         )
         silver.insert(index, operation)
 
-    # Split the request into individual requirement sentences.
+    # Split the request into individual lowercase sentences.
+    # This ensures phrase detection is case-insensitive.
     segments = [
-        segment.strip() for segment in re.split(r"[\n.;]", request) if segment.strip()
+        segment.strip().lower()
+        for segment in re.split(r"[\n.;]", request)
+        if segment.strip()
     ]
 
     # 1. Duplicate removal
@@ -242,7 +268,56 @@ def enforce_explicit_requirements(
             }
         )
 
-    # 4. Categorical standardization
+    # 4. Numeric age validation
+    age_range_phrases = [
+        "validate age",
+        "valid age range",
+        "remove invalid age",
+        "filter invalid age",
+        "exclude invalid age",
+        "age between 0 and 120",
+        "age from 0 to 120",
+        "age range 0 to 120",
+        "ages between 0 and 120",
+    ]
+
+    age_validation_requested = any(
+        phrase in segment for segment in segments for phrase in age_range_phrases
+    )
+
+    # Find the age column without depending on capitalization.
+    age_column = next(
+        (column for column in available_columns if column.lower() == "age"),
+        None,
+    )
+
+    if age_validation_requested and age_column:
+        age_details = columns[age_column]
+
+        if isinstance(age_details, dict):
+            age_type = age_details.get("data_type", "")
+
+            if get_numeric_type(age_type):
+                already_added = any(
+                    isinstance(operation, dict)
+                    and operation.get("name") == "validate_numeric_range"
+                    and operation.get("parameters", {}).get("column") == age_column
+                    for operation in silver
+                )
+
+                if not already_added:
+                    insert_before_writer(
+                        {
+                            "name": "validate_numeric_range",
+                            "parameters": {
+                                "column": age_column,
+                                "minimum": 0,
+                                "maximum": 120,
+                            },
+                        }
+                    )
+
+    # 5. Categorical standardization
     standardization_phrases = [
         "standardize",
         "standardise",
@@ -300,7 +375,7 @@ def build_aggregation(
 
     # Identify grouping column.
     group_match = re.search(
-        r"\b(?:group(?:ed)?\s+by|by)\s+([a-zA-Z_]+)",
+        r"\b(?:group(?:ed)?\s+by|by|per|for\s+each|in\s+each)\s+([a-zA-Z_]+)",
         request,
     )
 
@@ -322,64 +397,98 @@ def build_aggregation(
 
     aggregations = {}
 
-    # Identify requested average.
+    # Identify aggregation functions and their natural-language variations.
+    aggregation_patterns = {
+        "avg": r"\b(?:average|avg|mean)\b",
+        "sum": r"\b(?:sum|total)\b",
+        "min": r"\b(?:minimum|min)\b",
+        "max": r"\b(?:maximum|max)\b",
+    }
+
     for column in available_columns:
-        escaped = re.escape(column.lower())
+        column_words = column.lower().replace("_", " ")
+        words = column_words.split()
 
-        if re.search(
-            rf"\b(?:average|avg|mean)\s+{escaped}\b",
-            request,
-        ):
-            aggregations[f"average_{column}"] = {
-                "column": column,
-                "function": "avg",
-            }
+        # Support singular and plural column references.
+        column_variants = {column_words}
 
-    # Identify requested sum.
-    for column in available_columns:
-        escaped = re.escape(column.lower())
+        if words:
+            plural_words = words.copy()
 
-        if re.search(
-            rf"\b(?:total|sum)\s+{escaped}\b",
-            request,
-        ):
-            aggregations[f"total_{column}"] = {
-                "column": column,
-                "function": "sum",
-            }
+            if not plural_words[-1].endswith("s"):
+                plural_words[-1] += "s"
 
-    # Identify requested minimum.
-    for column in available_columns:
-        escaped = re.escape(column.lower())
+            column_variants.add(" ".join(plural_words))
 
-        if re.search(
-            rf"\b(?:minimum|min)\s+{escaped}\b",
-            request,
-        ):
-            aggregations[f"minimum_{column}"] = {
-                "column": column,
-                "function": "min",
-            }
+        column_pattern = "|".join(
+            re.escape(value) for value in sorted(column_variants, key=len, reverse=True)
+        )
 
-    # Identify requested maximum.
-    for column in available_columns:
-        escaped = re.escape(column.lower())
+        for function_name, metric_pattern in aggregation_patterns.items():
 
-        if re.search(
-            rf"\b(?:maximum|max)\s+{escaped}\b",
-            request,
-        ):
-            aggregations[f"maximum_{column}"] = {
-                "column": column,
-                "function": "max",
-            }
+            pattern = (
+                metric_pattern
+                + r"\s+(?:of\s+)?"
+                + r"(?:(?:customer|employee|record|row)\s+)?"
+                + rf"(?:{column_pattern})\b"
+            )
+
+            if re.search(pattern, request):
+
+                prefixes = {
+                    "avg": "average",
+                    "sum": "total",
+                    "min": "minimum",
+                    "max": "maximum",
+                }
+
+                output_name = f"{prefixes[function_name]}_{column}"
+
+                aggregations[output_name] = {
+                    "column": column,
+                    "function": function_name,
+                }
+
+        # Interpret oldest and youngest as age aggregations.
+        if column.lower() == "age":
+            oldest_requested = bool(
+                re.search(
+                    r"\b(?:oldest|eldest)\s+"
+                    r"(?:customer|customers|employee|employees|"
+                    r"person|people|individual|individuals|age)\b",
+                    request,
+                )
+            )
+
+            youngest_requested = bool(
+                re.search(
+                    r"\byoungest\s+"
+                    r"(?:customer|customers|employee|employees|"
+                    r"person|people|individual|individuals|age)\b",
+                    request,
+                )
+            )
+
+            if oldest_requested:
+                aggregations["maximum_age"] = {
+                    "column": column,
+                    "function": "max",
+                }
+
+            if youngest_requested:
+                aggregations["minimum_age"] = {
+                    "column": column,
+                    "function": "min",
+                }
 
     # Identify count requests.
     count_requested = bool(
         re.search(
-            r"\b(?:employee|customer|record|row)\s+count\b"
+            r"\b(?:employee|employees|customer|customers|"
+            r"record|records|row|rows)\s+count\b"
             r"|\bcount\s+of\s+(?:employees|customers|records|rows)\b"
-            r"|\bnumber\s+of\s+(?:employees|customers|records|rows)\b",
+            r"|\bnumber\s+of\s+(?:employees|customers|records|rows)\b"
+            r"|\bcount\s+(?:employees|customers|records|rows)\b",
             request,
         )
     )
@@ -406,7 +515,7 @@ def build_aggregation(
             "function": "count",
         }
 
-    # Existing customer statistics functionality.
+    # Preserve existing customer statistics functionality.
     if "customer statistics" in request or "customer statistic" in request:
         for output_name, column, function in [
             ("total_customers", "customer_id", "count"),
@@ -421,7 +530,6 @@ def build_aggregation(
                     "function": function,
                 }
 
-    # Do not silently generate an empty aggregation.
     if not aggregations:
         raise ValueError(
             "No supported aggregation metric could be identified "
@@ -537,7 +645,10 @@ def generator_node(state: AgentState) -> dict:
                 },
                 "gold": {
                     "operations": [
-                        build_aggregation(user_request, profile_data),
+                        build_aggregation(
+                            user_request,
+                            profile_data,
+                        ),
                         "write_gold",
                     ],
                 },

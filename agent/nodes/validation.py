@@ -76,6 +76,23 @@ def find_exact_columns_in_text(text, available_columns):
     return found
 
 
+def resolve_column_name(requested_column, available_columns):
+    """
+    Resolve a requested column name against the dataset schema,
+    including simple singular/plural variations.
+    """
+    requested_column = requested_column.lower()
+
+    if requested_column in available_columns:
+        return available_columns[requested_column]
+
+    for column in available_columns.values():
+        if requested_column in get_column_aliases(column):
+            return column
+
+    return None
+
+
 def check_requirement_coverage(user_request, specification, state):
     errors = []
 
@@ -184,8 +201,6 @@ def check_requirement_coverage(user_request, specification, state):
 
             configured_columns = set(parameters.get("columns", []))
 
-            # Only inspect the part of the request that asks
-            # for missing-value removal.
             segments = re.split(r"[\n.;]", request)
 
             requested_columns = set()
@@ -263,8 +278,6 @@ def check_requirement_coverage(user_request, specification, state):
             for operation in standardization_operations
         }
 
-        # Only match exact column names in the sentences
-        # requesting standardization.
         segments = re.split(r"[\n.;]", request)
 
         requested_columns = set()
@@ -323,6 +336,9 @@ def check_requirement_coverage(user_request, specification, state):
             "maximum",
             "min",
             "max",
+            "oldest",
+            "eldest",
+            "youngest",
             "count",
         ]
     )
@@ -348,14 +364,16 @@ def check_requirement_coverage(user_request, specification, state):
 
             # Check requested grouping columns.
             grouping_matches = re.findall(
-                r"\b(?:group(?:ed)?\s+by|by)\s+([a-zA-Z_]+)",
+                r"\b(?:group(?:ed)?\s+by|by|per|for\s+each|in\s+each)"
+                r"\s+([a-zA-Z_]+)",
                 request,
             )
 
             for requested_column in grouping_matches:
-                requested_column = requested_column.lower()
-
-                actual_column = available_columns.get(requested_column)
+                actual_column = resolve_column_name(
+                    requested_column,
+                    available_columns,
+                )
 
                 if actual_column is None:
                     errors.append(
@@ -381,19 +399,41 @@ def check_requirement_coverage(user_request, specification, state):
 
             # Check average, sum, minimum and maximum requests.
             metric_patterns = {
-                "avg": r"\b(?:average|avg|mean)\s+(?:of\s+)?([a-zA-Z_]+)",
-                "sum": r"\b(?:sum|total)\s+(?:of\s+)?([a-zA-Z_]+)",
-                "min": r"\b(?:minimum|min)\s+(?:of\s+)?([a-zA-Z_]+)",
-                "max": r"\b(?:maximum|max)\s+(?:of\s+)?([a-zA-Z_]+)",
+                "avg": (
+                    r"\b(?:average|avg|mean)\s+"
+                    r"(?:of\s+)?"
+                    r"(?:(?:customer|employee|record|row)\s+)?"
+                    r"([a-zA-Z_]+)"
+                ),
+                "sum": (
+                    r"\b(?:sum|total)\s+"
+                    r"(?!number\b)"
+                    r"(?:of\s+)?"
+                    r"(?:(?:customer|employee|record|row)\s+)?"
+                    r"([a-zA-Z_]+)"
+                ),
+                "min": (
+                    r"\b(?:minimum|min)\s+"
+                    r"(?:of\s+)?"
+                    r"(?:(?:customer|employee|record|row)\s+)?"
+                    r"([a-zA-Z_]+)"
+                ),
+                "max": (
+                    r"\b(?:maximum|max)\s+"
+                    r"(?:of\s+)?"
+                    r"(?:(?:customer|employee|record|row)\s+)?"
+                    r"([a-zA-Z_]+)"
+                ),
             }
 
             for function, pattern in metric_patterns.items():
                 matches = re.findall(pattern, request)
 
                 for requested_metric in matches:
-                    requested_metric = requested_metric.lower()
-
-                    actual_column = available_columns.get(requested_metric)
+                    actual_column = resolve_column_name(
+                        requested_metric,
+                        available_columns,
+                    )
 
                     if actual_column is None:
                         errors.append(
@@ -410,11 +450,54 @@ def check_requirement_coverage(user_request, specification, state):
                             f"{function} aggregation on '{actual_column}'."
                         )
 
-            # Count is a record-level metric in requests such as
-            # "employee count and average salary".
+            # Interpret oldest/eldest as maximum age.
+            oldest_requested = bool(
+                re.search(
+                    r"\b(?:oldest|eldest)\s+"
+                    r"(?:customer|customers|employee|employees|"
+                    r"person|people|individual|individuals|age)\b",
+                    request,
+                )
+            )
+
+            if oldest_requested:
+                if "age" not in available_columns:
+                    errors.append(
+                        "Oldest-person analysis was requested, "
+                        "but no age column exists."
+                    )
+                elif ("max", "age") not in configured_metrics:
+                    errors.append(
+                        "Oldest-person analysis was requested, "
+                        "but Gold is missing maximum age."
+                    )
+
+            # Interpret youngest as minimum age.
+            youngest_requested = bool(
+                re.search(
+                    r"\byoungest\s+"
+                    r"(?:customer|customers|employee|employees|"
+                    r"person|people|individual|individuals|age)\b",
+                    request,
+                )
+            )
+
+            if youngest_requested:
+                if "age" not in available_columns:
+                    errors.append(
+                        "Youngest-person analysis was requested, "
+                        "but no age column exists."
+                    )
+                elif ("min", "age") not in configured_metrics:
+                    errors.append(
+                        "Youngest-person analysis was requested, "
+                        "but Gold is missing minimum age."
+                    )
+
+            # Check requested record counts.
             count_requested = bool(
                 re.search(
-                    r"\bcount\b|\bnumber of\b|\btotal number of\b",
+                    r"\bcount\b" r"|\bnumber\s+of\b" r"|\btotal\s+number\s+of\b",
                     request,
                 )
             )
@@ -483,6 +566,3 @@ def validation_node(state: AgentState) -> dict:
             ),
         }
     }
-
-
-2

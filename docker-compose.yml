@@ -1,0 +1,152 @@
+name: lakehouse-agent
+
+x-airflow-common: &airflow-common
+  image: lakehouse-airflow:3.0.2
+  environment: &airflow-environment
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY in .env}
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET_KEY:?Set AIRFLOW_API_SECRET_KEY in .env}
+    AIRFLOW__CORE__INTERNAL_API_SECRET_KEY: ${AIRFLOW_INTERNAL_API_SECRET_KEY:?Set AIRFLOW_INTERNAL_API_SECRET_KEY in .env}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Set AIRFLOW_JWT_SECRET in .env}
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api-server:8080/execution/
+    AIRFLOW_CONN_SPARK_DEFAULT: spark://spark%3A%2F%2Fspark-master:7077
+    HADOOP_CONF_DIR: /opt/hadoop-conf
+    HADOOP_USER_NAME: usman
+    SPARK_HOME: /opt/spark
+    JAVA_HOME: /usr/lib/jvm/java-17-openjdk-arm64
+    PYSPARK_PYTHON: python
+    PYTHONPATH: /opt/airflow:/opt/spark/python:/opt/spark/python/lib/pyspark.zip:/opt/spark/python/lib/py4j-0.10.9.7-src.zip
+  volumes:
+    - ./orchestration/dags:/opt/airflow/dags
+    - ./orchestration/logs:/opt/airflow/logs
+    - ./orchestration/plugins:/opt/airflow/plugins
+    - ./infrastructure/docker/hadoop-conf:/opt/hadoop-conf:ro
+    - ./orchestration/jobs:/opt/airflow/jobs:ro
+    - ./pipeline:/opt/airflow/pipeline:ro
+  networks:
+    - lakehouse-network
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: airflow
+    volumes:
+      - lakehouse-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - lakehouse-network
+
+  airflow-init:
+    <<: *airflow-common
+    profiles:
+      - init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: airflow db migrate
+
+  airflow-api-server:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "8082:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    expose:
+      - "7078"
+      - "7079"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  spark-master:
+    image: lakehouse-spark:3.5.6
+    hostname: spark-master
+    environment:
+      HADOOP_CONF_DIR: /opt/hadoop-conf
+      HADOOP_USER_NAME: usman
+    volumes:
+      - ./infrastructure/docker/hadoop-conf:/opt/hadoop-conf:ro
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.master.Master
+      - --host
+      - spark-master
+      - --port
+      - "7077"
+      - --webui-port
+      - "8081"
+    ports:
+      - "8081:8081"
+    expose:
+      - "7077"
+    networks:
+      - lakehouse-network
+    restart: unless-stopped
+
+  spark-worker:
+    image: lakehouse-spark:3.5.6
+    hostname: spark-worker
+    environment:
+      HADOOP_CONF_DIR: /opt/hadoop-conf
+      HADOOP_USER_NAME: usman
+    volumes:
+      - ./infrastructure/docker/hadoop-conf:/opt/hadoop-conf:ro
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - spark://spark-master:7077
+      - --host
+      - spark-worker
+      - --webui-port
+      - "8083"
+      - --cores
+      - "2"
+      - --memory
+      - 2g
+    ports:
+      - "8083:8083"
+    depends_on:
+      - spark-master
+    networks:
+      - lakehouse-network
+    restart: unless-stopped
+
+volumes:
+  lakehouse-postgres-data:
+
+networks:
+  lakehouse-network:
+    driver: bridge

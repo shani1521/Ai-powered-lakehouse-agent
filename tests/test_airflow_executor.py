@@ -1,0 +1,150 @@
+import unittest
+from unittest.mock import patch
+
+from agent.tools.airflow_executor import execute_via_airflow
+
+VALID_SPEC = {
+    "pipeline_name": "generic_employee_pipeline",
+    "input_file": "employees.csv",
+    "source_format": "csv",
+    "layers": {
+        "bronze": {"operations": ["read_csv", "write_bronze"]},
+        "silver": {"operations": ["remove_duplicates", "write_silver"]},
+        "gold": {
+            "operations": [
+                {
+                    "name": "aggregate_data",
+                    "parameters": {
+                        "group_by_columns": ["department"],
+                        "aggregations": {
+                            "total_employees": {
+                                "column": "employee_id",
+                                "function": "count",
+                            }
+                        },
+                    },
+                },
+                "write_gold",
+            ]
+        },
+    },
+}
+
+
+class TestAirflowExecutor(unittest.TestCase):
+
+    def setUp(self):
+        self.common_args = {
+            "input_path": "employees.csv",
+            "specification": VALID_SPEC,
+            "approved": True,
+            "inspected_path": "employees.csv",
+            "inspected_sha256": "a" * 64,
+            "timeout_seconds": 10,
+            "poll_interval": 0,
+        }
+
+        self.staging_result = {
+            "status": "SUCCESS",
+            "hdfs_path": (
+                "hdfs://10.5.16.50:9000/"
+                "lakehouse/staging/agent_runs/test/employees.csv"
+            ),
+            "sha256": "a" * 64,
+        }
+
+    @patch("agent.tools.airflow_executor.stage_input_file")
+    def test_execution_without_approval_is_blocked(self, stage):
+        args = dict(self.common_args)
+        args["approved"] = False
+
+        result = execute_via_airflow(**args)
+
+        self.assertEqual(result["status"], "BLOCKED")
+        stage.assert_not_called()
+        print("PASS: Execution without approval is blocked.")
+
+    @patch("agent.tools.airflow_executor.stage_input_file")
+    def test_missing_inspection_is_blocked(self, stage):
+        args = dict(self.common_args)
+        args["inspected_sha256"] = None
+
+        result = execute_via_airflow(**args)
+
+        self.assertEqual(result["status"], "BLOCKED")
+        stage.assert_not_called()
+        print("PASS: Missing inspection details are blocked.")
+
+    @patch("agent.tools.airflow_executor.stage_input_file")
+    def test_invalid_specification_is_blocked(self, stage):
+        args = dict(self.common_args)
+        args["specification"] = {}
+
+        result = execute_via_airflow(**args)
+
+        self.assertEqual(result["status"], "BLOCKED")
+        stage.assert_not_called()
+        print("PASS: Invalid pipeline specifications are blocked.")
+
+    @patch("agent.tools.airflow_executor.AirflowClient")
+    @patch("agent.tools.airflow_executor.stage_input_file")
+    def test_successful_airflow_execution(self, stage, client_class):
+        stage.return_value = self.staging_result
+
+        client = client_class.return_value
+        client.get_dag_run.return_value = {"state": "success"}
+
+        result = execute_via_airflow(**self.common_args)
+
+        self.assertEqual(result["status"], "SUCCESS")
+        self.assertEqual(result["airflow_state"], "success")
+        self.assertEqual(result["dag_id"], "lakehouse_agent_pipeline")
+        self.assertTrue(result["bronze_path"].startswith("lakehouse.default.bronze_"))
+        client.trigger_dag.assert_called_once()
+
+        print("PASS: Successful Airflow execution is handled.")
+
+    @patch("agent.tools.airflow_executor.AirflowClient")
+    @patch("agent.tools.airflow_executor.stage_input_file")
+    def test_failed_airflow_execution(self, stage, client_class):
+        stage.return_value = self.staging_result
+
+        client = client_class.return_value
+        client.get_dag_run.return_value = {"state": "failed"}
+
+        result = execute_via_airflow(**self.common_args)
+
+        self.assertEqual(result["status"], "FAILED")
+        self.assertEqual(result["airflow_state"], "failed")
+
+        print("PASS: Failed Airflow execution is handled.")
+
+    @patch("agent.tools.airflow_executor.time.sleep")
+    @patch("agent.tools.airflow_executor.time.monotonic")
+    @patch("agent.tools.airflow_executor.AirflowClient")
+    @patch("agent.tools.airflow_executor.stage_input_file")
+    def test_airflow_timeout(
+        self,
+        stage,
+        client_class,
+        monotonic,
+        sleep,
+    ):
+        stage.return_value = self.staging_result
+
+        client = client_class.return_value
+        client.get_dag_run.return_value = {"state": "running"}
+
+        monotonic.side_effect = [0, 0, 11]
+
+        result = execute_via_airflow(**self.common_args)
+
+        self.assertEqual(result["status"], "FAILED")
+        self.assertEqual(result["airflow_state"], "timeout")
+
+        print("PASS: Airflow timeout is handled.")
+
+
+if __name__ == "__main__":
+    print("========== AIRFLOW COORDINATOR TESTS ==========")
+    unittest.main(verbosity=2)

@@ -13,7 +13,7 @@ from agent.nodes.validation import validation_node
 from agent.nodes.approval import approval_node
 from agent.nodes.reporting import reporting_node
 
-from agent.tools.execute_tool import execute_pipeline
+from agent.tools.airflow_executor import execute_via_airflow
 
 
 def check_error(state: AgentState) -> str:
@@ -33,11 +33,13 @@ def check_approval(state: AgentState) -> str:
 
 
 def execution_node(state: AgentState) -> dict:
-
     inspection = state.get("inspection", {})
 
-    result = execute_pipeline(
-        input_path=state.get("file_path", "data/input/customers.csv"),
+    result = execute_via_airflow(
+        input_path=state.get(
+            "file_path",
+            "data/input/customers.csv",
+        ),
         specification=state.get("pipeline_spec", {}),
         approved=state.get("approval", False),
         inspected_path=inspection.get("file_path"),

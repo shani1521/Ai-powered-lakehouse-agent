@@ -29,7 +29,20 @@ def make_state():
     }
 
 
-def make_spec():
+def make_spec(group_by_columns=None, additional_aggregations=None):
+    if group_by_columns is None:
+        group_by_columns = ["country"]
+
+    aggregations = {
+        "total_customers": {
+            "column": "customer_id",
+            "function": "count",
+        }
+    }
+
+    if additional_aggregations:
+        aggregations.update(additional_aggregations)
+
     return {
         "layers": {
             "bronze": {"operations": ["read_csv", "write_bronze"]},
@@ -49,13 +62,8 @@ def make_spec():
                     {
                         "name": "aggregate_data",
                         "parameters": {
-                            "group_by_columns": ["country"],
-                            "aggregations": {
-                                "total_customers": {
-                                    "column": "customer_id",
-                                    "function": "count",
-                                }
-                            },
+                            "group_by_columns": group_by_columns,
+                            "aggregations": aggregations,
                         },
                     },
                     "write_gold",
@@ -65,10 +73,13 @@ def make_spec():
     }
 
 
-def run_test(name, request, expected_pass):
+def run_test(name, request, expected_pass, specification=None):
+    if specification is None:
+        specification = make_spec()
+
     errors = check_requirement_coverage(
         user_request=request,
-        specification=make_spec(),
+        specification=specification,
         state=make_state(),
     )
 
@@ -85,6 +96,10 @@ def run_test(name, request, expected_pass):
 
 
 def main():
+    # --------------------------------------------------
+    # Existing requirement tests
+    # --------------------------------------------------
+
     run_test(
         "TEST 1: Duplicate removal",
         "Remove duplicates from customers.",
@@ -125,6 +140,79 @@ def main():
         "TEST 7: Missing-value checks",
         "Perform missing value checks.",
         True,
+    )
+
+    # --------------------------------------------------
+    # Oldest and youngest validation
+    # --------------------------------------------------
+
+    run_test(
+        "TEST 8: Oldest customer requires maximum age",
+        "Find the oldest customer.",
+        False,
+    )
+
+    run_test(
+        "TEST 9: Youngest customer requires minimum age",
+        "Find the youngest customer.",
+        False,
+    )
+
+    run_test(
+        "TEST 10: Oldest customer with maximum age configured",
+        "Find the oldest customer.",
+        True,
+        specification=make_spec(
+            additional_aggregations={
+                "oldest_age": {
+                    "column": "age",
+                    "function": "max",
+                }
+            }
+        ),
+    )
+
+    run_test(
+        "TEST 11: Youngest customer with minimum age configured",
+        "Find the youngest customer.",
+        True,
+        specification=make_spec(
+            additional_aggregations={
+                "youngest_age": {
+                    "column": "age",
+                    "function": "min",
+                }
+            }
+        ),
+    )
+
+    # --------------------------------------------------
+    # Grouping phrase validation
+    # --------------------------------------------------
+
+    run_test(
+        "TEST 12: Grouping using 'per country'",
+        "Calculate customer count per country.",
+        True,
+    )
+
+    run_test(
+        "TEST 13: Grouping using 'for each country'",
+        "Calculate customer count for each country.",
+        True,
+    )
+
+    run_test(
+        "TEST 14: Grouping using 'in each country'",
+        "Calculate customer count in each country.",
+        True,
+    )
+
+    run_test(
+        "TEST 15: Missing requested grouping column",
+        "Calculate customer count by country.",
+        False,
+        specification=make_spec(group_by_columns=[]),
     )
 
     print("\nALL REQUIREMENT COVERAGE TESTS PASSED")
