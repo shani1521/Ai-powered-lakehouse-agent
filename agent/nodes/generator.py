@@ -366,169 +366,242 @@ def enforce_explicit_requirements(
 def build_aggregation(
     user_request: str,
     profile_data: dict,
+    interpreted_intent: dict = None,
 ) -> dict:
-
     request = user_request.lower()
     columns = get_profile_columns(profile_data)
     available_columns = list(columns.keys())
     string_columns = get_string_columns(columns)
 
-    # Identify grouping column.
-    group_match = re.search(
-        r"\b(?:group(?:ed)?\s+by|by|per|for\s+each|in\s+each)\s+([a-zA-Z_]+)",
-        request,
-    )
-
-    group_column = None
-
-    if group_match:
-        group_column = find_column_in_text(
-            group_match.group(1),
-            available_columns,
-        )
-
-    if not group_column and string_columns:
-        group_column = string_columns[0]
-
-    if not group_column:
-        raise ValueError(
-            "Cannot determine a valid grouping column for Gold aggregation."
-        )
-
     aggregations = {}
+    group_columns = []
 
-    # Identify aggregation functions and their natural-language variations.
-    aggregation_patterns = {
-        "avg": r"\b(?:average|avg|mean)\b",
-        "sum": r"\b(?:sum|total)\b",
-        "min": r"\b(?:minimum|min)\b",
-        "max": r"\b(?:maximum|max)\b",
-    }
+    # Use validated structured intent when available.
+    if isinstance(interpreted_intent, dict):
+        requirements = interpreted_intent.get("requirements", [])
 
-    for column in available_columns:
-        column_words = column.lower().replace("_", " ")
-        words = column_words.split()
+        for requirement in requirements:
+            if not isinstance(requirement, dict):
+                continue
 
-        # Support singular and plural column references.
-        column_variants = {column_words}
+            if requirement.get("layer") != "gold":
+                continue
 
-        if words:
-            plural_words = words.copy()
+            function = requirement.get("function")
+            if function not in {"count", "sum", "avg", "min", "max"}:
+                continue
 
-            if not plural_words[-1].endswith("s"):
-                plural_words[-1] += "s"
+            requested_columns = requirement.get("columns", [])
+            requested_groups = requirement.get("group_by_columns", [])
+            operation = requirement.get("operation", "").lower()
 
-            column_variants.add(" ".join(plural_words))
+            if not isinstance(requested_columns, list):
+                continue
 
-        column_pattern = "|".join(
-            re.escape(value) for value in sorted(column_variants, key=len, reverse=True)
-        )
+            if not isinstance(requested_groups, list):
+                continue
 
-        for function_name, metric_pattern in aggregation_patterns.items():
+            # Resolve grouping columns against the actual dataset schema.
+            valid_groups = [
+                column
+                for column in requested_groups
+                if isinstance(column, str) and column in columns
+            ]
 
-            pattern = (
-                metric_pattern
-                + r"\s+(?:of\s+)?"
-                + r"(?:(?:customer|employee|record|row)\s+)?"
-                + rf"(?:{column_pattern})\b"
-            )
-
-            if re.search(pattern, request):
-
-                prefixes = {
-                    "avg": "average",
-                    "sum": "total",
-                    "min": "minimum",
-                    "max": "maximum",
-                }
-
-                output_name = f"{prefixes[function_name]}_{column}"
-
-                aggregations[output_name] = {
-                    "column": column,
-                    "function": function_name,
-                }
-
-        # Interpret oldest and youngest as age aggregations.
-        if column.lower() == "age":
-            oldest_requested = bool(
-                re.search(
-                    r"\b(?:oldest|eldest)\s+"
-                    r"(?:customer|customers|employee|employees|"
-                    r"person|people|individual|individuals|age)\b",
-                    request,
+            # Recover grouping information from an explicit
+            # operation name such as customer_statistics_by_country.
+            if not valid_groups and "_by_" in operation:
+                suffix = operation.rsplit("_by_", 1)[1]
+                matching_column = next(
+                    (
+                        column
+                        for column in available_columns
+                        if column.lower() == suffix.lower()
+                    ),
+                    None,
                 )
-            )
+                if matching_column:
+                    valid_groups.append(matching_column)
 
-            youngest_requested = bool(
-                re.search(
-                    r"\byoungest\s+"
-                    r"(?:customer|customers|employee|employees|"
-                    r"person|people|individual|individuals|age)\b",
-                    request,
+            # Qwen may identify the grouping column in "columns"
+            # rather than "group_by_columns".
+            if not valid_groups and "by_" in operation:
+                valid_groups = [
+                    column
+                    for column in requested_columns
+                    if isinstance(column, str)
+                    and column in columns
+                    and column in string_columns
+                ]
+
+            if valid_groups:
+                group_columns = valid_groups
+
+            metric_columns = [
+                column
+                for column in requested_columns
+                if isinstance(column, str)
+                and column in columns
+                and column not in group_columns
+            ]
+
+            # Count uses a stable identifier when one is available.
+            if function == "count":
+                count_column = next(
+                    (
+                        column
+                        for column in available_columns
+                        if column.lower() in {"customer_id", "employee_id", "id"}
+                    ),
+                    available_columns[0] if available_columns else None,
                 )
-            )
 
-            if oldest_requested:
-                aggregations["maximum_age"] = {
-                    "column": column,
-                    "function": "max",
-                }
+                if count_column:
+                    aggregations["total_records"] = {
+                        "column": count_column,
+                        "function": "count",
+                    }
 
-            if youngest_requested:
-                aggregations["minimum_age"] = {
-                    "column": column,
-                    "function": "min",
-                }
+            else:
+                for column in metric_columns:
+                    prefixes = {
+                        "avg": "average",
+                        "sum": "total",
+                        "min": "minimum",
+                        "max": "maximum",
+                    }
 
-    # Identify count requests.
-    count_requested = bool(
-        re.search(
-            r"\b(?:employee|employees|customer|customers|"
-            r"record|records|row|rows)\s+count\b"
-            r"|\bcount\s+of\s+(?:employees|customers|records|rows)\b"
-            r"|\bnumber\s+of\s+(?:employees|customers|records|rows)\b"
-            r"|\bcount\s+(?:employees|customers|records|rows)\b",
+                    aggregations[f"{prefixes[function]}_{column}"] = {
+                        "column": column,
+                        "function": function,
+                    }
+
+    # Fall back to the existing deterministic natural-language rules.
+    if not aggregations:
+        group_match = re.search(
+            r"\b(?:group(?:ed)?\s+by|by|per|for\s+each|in\s+each)\s+([a-zA-Z_]+)",
             request,
         )
-    )
 
-    if count_requested:
-        identifier_column = next(
-            (
-                column
-                for column in available_columns
-                if column.lower()
-                in {
-                    "employee_id",
-                    "customer_id",
-                    "id",
-                }
-            ),
-            None,
-        )
+        group_column = None
 
-        count_column = identifier_column or available_columns[0]
+        if group_match:
+            group_column = find_column_in_text(
+                group_match.group(1),
+                available_columns,
+            )
 
-        aggregations["total_records"] = {
-            "column": count_column,
-            "function": "count",
+        if not group_column and string_columns:
+            group_column = string_columns[0]
+
+        if not group_column:
+            raise ValueError(
+                "Cannot determine a valid grouping column for Gold aggregation."
+            )
+
+        group_columns = [group_column]
+
+        aggregation_patterns = {
+            "avg": r"\b(?:average|avg|mean)\b",
+            "sum": r"\b(?:sum|total)\b",
+            "min": r"\b(?:minimum|min)\b",
+            "max": r"\b(?:maximum|max)\b",
         }
 
-    # Preserve existing customer statistics functionality.
-    if "customer statistics" in request or "customer statistic" in request:
-        for output_name, column, function in [
-            ("total_customers", "customer_id", "count"),
-            ("total_age", "age", "sum"),
-            ("average_age", "age", "avg"),
-            ("minimum_age", "age", "min"),
-            ("maximum_age", "age", "max"),
-        ]:
-            if column in available_columns:
-                aggregations[output_name] = {
-                    "column": column,
-                    "function": function,
-                }
+        for column in available_columns:
+            column_words = column.lower().replace("_", " ")
+            words = column_words.split()
+
+            column_variants = {column_words}
+
+            if words:
+                plural_words = words.copy()
+                if not plural_words[-1].endswith("s"):
+                    plural_words[-1] += "s"
+                column_variants.add(" ".join(plural_words))
+
+            column_pattern = "|".join(
+                re.escape(value)
+                for value in sorted(
+                    column_variants,
+                    key=len,
+                    reverse=True,
+                )
+            )
+
+            for function_name, metric_pattern in aggregation_patterns.items():
+                pattern = (
+                    metric_pattern
+                    + r"\s+(?:of\s+)?"
+                    + r"(?:(?:customer|employee|record|row)\s+)?"
+                    + rf"(?:{column_pattern})\b"
+                )
+
+                if re.search(pattern, request):
+                    prefixes = {
+                        "avg": "average",
+                        "sum": "total",
+                        "min": "minimum",
+                        "max": "maximum",
+                    }
+
+                    aggregations[f"{prefixes[function_name]}_{column}"] = {
+                        "column": column,
+                        "function": function_name,
+                    }
+
+            if column.lower() == "age":
+                if re.search(r"\b(?:oldest|eldest)\b", request):
+                    aggregations["maximum_age"] = {
+                        "column": column,
+                        "function": "max",
+                    }
+
+                if re.search(r"\byoungest\b", request):
+                    aggregations["minimum_age"] = {
+                        "column": column,
+                        "function": "min",
+                    }
+
+        count_requested = bool(
+            re.search(
+                r"\b(?:employee|employees|customer|customers|"
+                r"record|records|row|rows)\s+count\b"
+                r"|\bcount\s+of\s+(?:employees|customers|records|rows)\b"
+                r"|\bnumber\s+of\s+(?:employees|customers|records|rows)\b"
+                r"|\bcount\s+(?:employees|customers|records|rows)\b",
+                request,
+            )
+        )
+
+        if count_requested:
+            count_column = next(
+                (
+                    column
+                    for column in available_columns
+                    if column.lower() in {"employee_id", "customer_id", "id"}
+                ),
+                available_columns[0],
+            )
+
+            aggregations["total_records"] = {
+                "column": count_column,
+                "function": "count",
+            }
+
+        if "customer statistics" in request or "customer statistic" in request:
+            for output_name, column, function in [
+                ("total_customers", "customer_id", "count"),
+                ("total_age", "age", "sum"),
+                ("average_age", "age", "avg"),
+                ("minimum_age", "age", "min"),
+                ("maximum_age", "age", "max"),
+            ]:
+                if column in available_columns:
+                    aggregations[output_name] = {
+                        "column": column,
+                        "function": function,
+                    }
 
     if not aggregations:
         raise ValueError(
@@ -536,10 +609,15 @@ def build_aggregation(
             "from the user request."
         )
 
+    if not group_columns:
+        raise ValueError(
+            "Cannot determine a valid grouping column for Gold aggregation."
+        )
+
     return {
         "name": "aggregate_data",
         "parameters": {
-            "group_by_columns": [group_column],
+            "group_by_columns": group_columns,
             "aggregations": aggregations,
         },
     }
@@ -549,6 +627,7 @@ def ensure_default_customer_statistics(
     specification: dict,
     user_request: str,
     profile_data: dict,
+    interpreted_intent: dict = None,
 ) -> dict:
 
     request = user_request.lower()
@@ -562,7 +641,11 @@ def ensure_default_customer_statistics(
     )
 
     gold["operations"] = [
-        build_aggregation(user_request, profile_data),
+        build_aggregation(
+            user_request,
+            profile_data,
+            interpreted_intent,
+        ),
         "write_gold",
     ]
 
@@ -602,7 +685,11 @@ def generator_node(state: AgentState) -> dict:
     source_format = source_format.lower()
 
     profile_data = profiling.get("profile", profiling)
-    user_request = state.get("user_request", "")
+    # Always use the original request for deterministic requirement enforcement.
+    user_request = state.get("user_request") or state.get(
+        "generation_request",
+        "",
+    )
 
     if not file_name:
         return {
@@ -648,6 +735,7 @@ def generator_node(state: AgentState) -> dict:
                         build_aggregation(
                             user_request,
                             profile_data,
+                            state.get("interpreted_intent"),
                         ),
                         "write_gold",
                     ],
@@ -671,6 +759,7 @@ def generator_node(state: AgentState) -> dict:
             specification,
             user_request,
             profile_data,
+            state.get("interpreted_intent"),
         )
 
         # Validate before returning.

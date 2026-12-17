@@ -2,9 +2,14 @@ import os
 import time
 
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import quote
 
 import requests
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 
 class AirflowAPIError(RuntimeError):
@@ -17,7 +22,6 @@ class AirflowClient:
         self.base_url = os.environ["AIRFLOW_API_URL"].rstrip("/")
         self.username = os.environ["AIRFLOW_API_USERNAME"]
         self.password = os.environ["AIRFLOW_API_PASSWORD"]
-
         self.timeout = 30
         self.retry_attempts = 3
         self.retry_backoff_seconds = 1
@@ -42,7 +46,6 @@ class AirflowClient:
     def _request(self, method, endpoint, **kwargs):
         method = method.upper()
         attempts = self.retry_attempts if method == "GET" else 1
-
         headers = kwargs.pop("headers", {})
 
         for attempt in range(attempts):
@@ -148,6 +151,7 @@ class AirflowClient:
         try_number=1,
     ):
         """Retrieve logs for a specific Airflow task attempt."""
+
         endpoint = (
             f"/api/v2/dags/{quote(dag_id, safe='')}"
             f"/dagRuns/{quote(dag_run_id, safe='')}"

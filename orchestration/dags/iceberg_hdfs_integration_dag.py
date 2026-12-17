@@ -1,9 +1,7 @@
 from datetime import datetime, timezone
 
 from airflow import DAG
-from airflow.providers.apache.spark.operators.spark_submit import (
-    SparkSubmitOperator,
-)
+from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
 
 with DAG(
     dag_id="iceberg_hdfs_integration_test",
@@ -29,13 +27,17 @@ with DAG(
             "spark.executor.cores": "1",
             "spark.executor.instances": "1",
             "spark.executor.memory": "1g",
+            "spark.hadoop.dfs.client.use.datanode.hostname": "true",
             "spark.sql.extensions": (
-                "org.apache.iceberg.spark.extensions." "IcebergSparkSessionExtensions"
+                "org.apache.iceberg.spark.extensions."
+                "IcebergSparkSessionExtensions"
             ),
-            "spark.sql.catalog.lakehouse": ("org.apache.iceberg.spark.SparkCatalog"),
+            "spark.sql.catalog.lakehouse": (
+                "org.apache.iceberg.spark.SparkCatalog"
+            ),
             "spark.sql.catalog.lakehouse.type": "hadoop",
             "spark.sql.catalog.lakehouse.warehouse": (
-                "hdfs://10.5.16.50:9000/lakehouse/warehouse"
+                "hdfs://host.docker.internal:9000/lakehouse/warehouse"
             ),
         },
     )

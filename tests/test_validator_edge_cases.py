@@ -21,7 +21,7 @@ VALID_SPEC = {
 }
 
 
-def test_case(name, specification):
+def check_invalid_spec(name, specification):
     print(f"\nTEST: {name}")
 
     result = validate_pipeline_spec(specification)
@@ -40,31 +40,31 @@ def main():
     print("\n========== VALIDATOR EDGE CASE TESTS ==========")
 
     # Test 1: Specification is not a dictionary
-    test_case("Non-dictionary specification", [])
+    check_invalid_spec("Non-dictionary specification", [])
 
     # Test 2: Bronze configuration is not a dictionary
     spec = VALID_SPEC.copy()
     spec["layers"] = VALID_SPEC["layers"].copy()
     spec["layers"]["bronze"] = []
-    test_case("Invalid Bronze configuration", spec)
+    check_invalid_spec("Invalid Bronze configuration", spec)
 
     # Test 3: Silver configuration is not a dictionary
     spec = VALID_SPEC.copy()
     spec["layers"] = VALID_SPEC["layers"].copy()
     spec["layers"]["silver"] = []
-    test_case("Invalid Silver configuration", spec)
+    check_invalid_spec("Invalid Silver configuration", spec)
 
     # Test 4: Gold configuration is not a dictionary
     spec = VALID_SPEC.copy()
     spec["layers"] = VALID_SPEC["layers"].copy()
     spec["layers"]["gold"] = []
-    test_case("Invalid Gold configuration", spec)
+    check_invalid_spec("Invalid Gold configuration", spec)
 
     # Test 5: Unsupported layer
     spec = VALID_SPEC.copy()
     spec["layers"] = VALID_SPEC["layers"].copy()
     spec["layers"]["platinum"] = {"operations": ["write_gold"]}
-    test_case("Unsupported layer", spec)
+    check_invalid_spec("Unsupported layer", spec)
 
     print("\nALL EDGE CASE TESTS PASSED")
 

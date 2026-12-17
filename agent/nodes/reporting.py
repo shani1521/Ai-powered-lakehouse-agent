@@ -21,7 +21,7 @@ def reporting_node(state: AgentState) -> dict:
         "BLOCKED": (
             "Pipeline execution was blocked. " "No production pipeline was launched."
         ),
-        "UNKNOWN": ("Pipeline execution status is unavailable."),
+        "UNKNOWN": "Pipeline execution status is unavailable.",
     }
 
     bronze_path = execution.get("bronze_path")
@@ -44,18 +44,18 @@ def reporting_node(state: AgentState) -> dict:
         "airflow_state": execution.get("airflow_state"),
         "input_path": execution.get("input_path"),
         "input_sha256": execution.get("input_sha256"),
-        # Pipeline output paths
+        "input_integrity_verified": execution.get("input_integrity_verified"),
         "bronze_path": bronze_path,
         "silver_path": silver_path,
         "gold_path": gold_path,
-        # Backward-compatible table aliases
-        "bronze_table": bronze_path,
-        "silver_table": silver_path,
-        "gold_table": gold_path,
-        # Execution monitoring
+        "bronze_table": execution.get("bronze_table", bronze_path),
+        "silver_table": execution.get("silver_table", silver_path),
+        "gold_table": execution.get("gold_table", gold_path),
         "execution_log_path": execution.get("execution_log_path"),
+        "execution_log_reference": execution.get("execution_log_reference"),
         "duration_seconds": execution.get("duration_seconds"),
         "snapshot_verified": execution.get("snapshot_verified"),
+        "snapshot_verification": execution.get("snapshot_verification"),
         "data_quality_report": execution.get("data_quality_report"),
     }
 

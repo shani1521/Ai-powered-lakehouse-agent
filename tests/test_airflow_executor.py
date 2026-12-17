@@ -96,15 +96,53 @@ class TestAirflowExecutor(unittest.TestCase):
         client = client_class.return_value
         client.get_dag_run.return_value = {"state": "success"}
 
+        snapshot_verification = {
+            layer: {
+                "verified": True,
+                "snapshot_id": f"snapshot_{layer}",
+                "committed_at": "2026-12-16 22:00:00",
+            }
+            for layer in ("bronze", "silver", "gold")
+        }
+
+        spark_result = {
+            "status": "SUCCESS",
+            "run_id": "test_run",
+            "dataset_name": "employees",
+            "input_path": self.staging_result["hdfs_path"],
+            "input_sha256": self.staging_result["sha256"],
+            "bronze_table": "lakehouse.default.bronze_employees_test",
+            "silver_table": "lakehouse.default.silver_employees_test",
+            "gold_table": "lakehouse.default.gold_employees_test",
+            "data_quality_report": None,
+            "snapshot_verified": True,
+            "snapshot_verification": snapshot_verification,
+        }
+
+        client.get_task_logs.return_value = {
+            "content": [
+                {"event": ("LAKEHOUSE_PIPELINE_RESULT=" + json.dumps(spark_result))}
+            ]
+        }
+
         result = execute_via_airflow(**self.common_args)
 
         self.assertEqual(result["status"], "SUCCESS")
         self.assertEqual(result["airflow_state"], "success")
         self.assertEqual(result["dag_id"], "lakehouse_agent_pipeline")
-        self.assertTrue(result["bronze_path"].startswith("lakehouse.default.bronze_"))
+        self.assertEqual(result["bronze_path"], spark_result["bronze_table"])
+        self.assertEqual(result["silver_path"], spark_result["silver_table"])
+        self.assertEqual(result["gold_path"], spark_result["gold_table"])
+        self.assertTrue(result["input_integrity_verified"])
+        self.assertTrue(result["snapshot_verified"])
+        self.assertEqual(
+            result["snapshot_verification"],
+            snapshot_verification,
+        )
+        self.assertIsNotNone(result["duration_seconds"])
         client.trigger_dag.assert_called_once()
-
-        print("PASS: Successful Airflow execution is handled.")
+        client.get_task_logs.assert_called_once()
+        print("PASS: Airflow, Spark and Iceberg snapshot verification handled.")
 
     @patch("agent.tools.airflow_executor.AirflowClient")
     @patch("agent.tools.airflow_executor.stage_input_file")

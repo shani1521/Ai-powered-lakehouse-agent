@@ -196,7 +196,36 @@ def safe_identifier(value):
 
 
 def write_iceberg_table(df, table_name):
-    (df.writeTo(table_name).using("iceberg").create())
+    df.writeTo(table_name).using("iceberg").create()
+
+
+def verify_iceberg_snapshot(spark, table_name):
+    """Verify that an Iceberg table has a committed snapshot."""
+    snapshots_table = f"{table_name}.snapshots"
+    snapshots = spark.sql(f"""
+        SELECT snapshot_id, committed_at
+        FROM {snapshots_table}
+        ORDER BY committed_at DESC
+        LIMIT 1
+        """).collect()
+
+    if not snapshots:
+        raise RuntimeError(f"Iceberg snapshot verification failed: {table_name}")
+
+    snapshot = snapshots[0]
+    snapshot_id = snapshot["snapshot_id"]
+
+    if snapshot_id is None:
+        raise RuntimeError(
+            f"Iceberg snapshot verification failed: {table_name} has no snapshot_id."
+        )
+
+    return {
+        "table": table_name,
+        "snapshot_id": snapshot_id,
+        "committed_at": str(snapshot["committed_at"]),
+        "verified": True,
+    }
 
 
 def main():
@@ -242,7 +271,7 @@ def main():
         .config("spark.sql.catalog.lakehouse.type", "hadoop")
         .config(
             "spark.sql.catalog.lakehouse.warehouse",
-            "hdfs://10.5.16.50:9000/lakehouse/warehouse",
+            "hdfs://host.docker.internal:9000/lakehouse/warehouse",
         )
         .getOrCreate()
     )
@@ -333,8 +362,24 @@ def main():
 
         print("\n========== VERIFY OUTPUT TABLES ==========")
 
+        snapshot_verification = {
+            "bronze": verify_iceberg_snapshot(spark, bronze_table),
+            "silver": verify_iceberg_snapshot(spark, silver_table),
+            "gold": verify_iceberg_snapshot(spark, gold_table),
+        }
+
+        snapshot_verified = all(
+            item["verified"] for item in snapshot_verification.values()
+        )
+
+        if not snapshot_verified:
+            raise RuntimeError("One or more Iceberg snapshots could not be verified.")
+
         for table_name in (bronze_table, silver_table, gold_table):
             spark.table(table_name).limit(1).show(truncate=False)
+
+        print("PASS: All three Iceberg snapshots verified.")
+        print(json.dumps(snapshot_verification, indent=2))
 
         result = {
             "status": "SUCCESS",
@@ -346,6 +391,8 @@ def main():
             "silver_table": silver_table,
             "gold_table": gold_table,
             "data_quality_report": quality_report,
+            "snapshot_verified": snapshot_verified,
+            "snapshot_verification": snapshot_verification,
         }
 
         print("\n========== PIPELINE RESULT ==========")

@@ -151,7 +151,7 @@ def stage_input_file(
     return {
         "status": "SUCCESS",
         "local_path": str(local_path),
-        "hdfs_path": f"hdfs://10.5.16.50:9000{hdfs_path}",
+        "hdfs_path": f"hdfs://host.docker.internal:9000{hdfs_path}",
         "sha256": remote_digest,
         "run_id": run_id,
         "message": "Input uploaded to HDFS and SHA-256 verified.",

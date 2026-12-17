@@ -9,6 +9,7 @@ from agent.tools.hdfs_client import stage_input_file
 from agent.tools.pipeline_validator import validate_pipeline_spec
 
 DAG_ID = "lakehouse_agent_pipeline"
+TASK_ID = "execute_lakehouse_pipeline"
 
 
 def _safe_identifier(value):
@@ -24,17 +25,14 @@ def _safe_identifier(value):
     return result[:100]
 
 
-def _extract_data_quality_report(log_response):
-    """Extract the structured data quality report from Airflow task logs."""
+def _extract_log_markers(log_response, marker):
+    """Extract a JSON object following a marker in Airflow task logs."""
     if not isinstance(log_response, dict):
         return None
 
     content = log_response.get("content", [])
-
     if not isinstance(content, list):
         return None
-
-    marker = "LAKEHOUSE_DATA_QUALITY_RESULT="
 
     for item in content:
         if isinstance(item, str):
@@ -50,14 +48,30 @@ def _extract_data_quality_report(log_response):
         payload = log_line.split(marker, 1)[1].strip()
 
         try:
-            report = json.loads(payload)
+            result = json.loads(payload)
         except json.JSONDecodeError:
             continue
 
-        if isinstance(report, dict):
-            return report
+        if isinstance(result, dict):
+            return result
 
     return None
+
+
+def _extract_data_quality_report(log_response):
+    """Extract the structured data quality report."""
+    return _extract_log_markers(
+        log_response,
+        "LAKEHOUSE_DATA_QUALITY_RESULT=",
+    )
+
+
+def _extract_pipeline_result(log_response):
+    """Extract the final structured Spark pipeline result."""
+    return _extract_log_markers(
+        log_response,
+        "LAKEHOUSE_PIPELINE_RESULT=",
+    )
 
 
 def execute_via_airflow(
@@ -115,6 +129,8 @@ def execute_via_airflow(
             "spec_json": json.dumps(specification),
         }
 
+        execution_started = time.monotonic()
+
         client.trigger_dag(
             dag_id=DAG_ID,
             dag_run_id=dag_run_id,
@@ -133,52 +149,146 @@ def execute_via_airflow(
             print(f"Airflow execution state: {state}")
 
             if state in ("success", "failed", "canceled"):
+                duration_seconds = round(
+                    time.monotonic() - execution_started,
+                    3,
+                )
+
+                task_logs = None
+                pipeline_result = None
                 quality_report = None
+                log_reference = (
+                    f"/api/v2/dags/{DAG_ID}/dagRuns/{dag_run_id}"
+                    f"/taskInstances/{TASK_ID}/logs/1"
+                )
 
                 try:
                     task_logs = client.get_task_logs(
                         DAG_ID,
                         dag_run_id,
-                        "execute_lakehouse_pipeline",
+                        TASK_ID,
                     )
+
+                    pipeline_result = _extract_pipeline_result(task_logs)
                     quality_report = _extract_data_quality_report(task_logs)
+
+                    if quality_report is None and pipeline_result:
+                        quality_report = pipeline_result.get("data_quality_report")
+
                 except Exception as log_error:
                     print(
-                        "Warning: Could not retrieve data quality report: "
+                        "Warning: Could not retrieve Spark pipeline results: "
                         f"{log_error}"
                     )
 
                 if state == "success":
-                    dataset_name = _safe_identifier(PurePath(input_path).stem)
+                    if not pipeline_result:
+                        return {
+                            "status": "FAILED",
+                            "message": (
+                                "Airflow succeeded, but the structured "
+                                "Spark pipeline result could not be retrieved."
+                            ),
+                            "run_id": run_id,
+                            "dag_id": DAG_ID,
+                            "dag_run_id": dag_run_id,
+                            "airflow_state": state,
+                            "duration_seconds": duration_seconds,
+                            "execution_log_reference": log_reference,
+                        }
 
-                    prefix = f"{dataset_name}_{_safe_identifier(run_id)}"
+                    actual_sha256 = pipeline_result.get("input_sha256")
+                    input_integrity_verified = (
+                        isinstance(actual_sha256, str)
+                        and actual_sha256 == staging["sha256"]
+                    )
+
+                    if not input_integrity_verified:
+                        return {
+                            "status": "FAILED",
+                            "message": (
+                                "Spark completed, but input SHA-256 "
+                                "verification could not be confirmed."
+                            ),
+                            "run_id": run_id,
+                            "dag_id": DAG_ID,
+                            "dag_run_id": dag_run_id,
+                            "airflow_state": state,
+                            "duration_seconds": duration_seconds,
+                            "input_sha256": staging["sha256"],
+                            "spark_input_sha256": actual_sha256,
+                            "input_integrity_verified": False,
+                            "execution_log_reference": log_reference,
+                        }
+
+                    snapshot_verification = pipeline_result.get(
+                        "snapshot_verification",
+                        {},
+                    )
+                    snapshot_verified = (
+                        pipeline_result.get("snapshot_verified") is True
+                        and isinstance(snapshot_verification, dict)
+                        and all(
+                            isinstance(snapshot_verification.get(layer), dict)
+                            and snapshot_verification[layer].get("verified") is True
+                            and snapshot_verification[layer].get("snapshot_id")
+                            for layer in ("bronze", "silver", "gold")
+                        )
+                    )
+
+                    if not snapshot_verified:
+                        return {
+                            "status": "FAILED",
+                            "message": (
+                                "Spark completed, but Iceberg snapshot verification "
+                                "failed or could not be confirmed for all three layers."
+                            ),
+                            "run_id": run_id,
+                            "dag_id": DAG_ID,
+                            "dag_run_id": dag_run_id,
+                            "airflow_state": state,
+                            "duration_seconds": duration_seconds,
+                            "input_sha256": staging["sha256"],
+                            "input_integrity_verified": True,
+                            "snapshot_verified": False,
+                            "snapshot_verification": snapshot_verification,
+                            "execution_log_reference": log_reference,
+                        }
 
                     return {
                         "status": "SUCCESS",
-                        "message": "Airflow and Spark pipeline completed successfully.",
+                        "message": (
+                            "Airflow and Spark pipeline completed successfully."
+                        ),
                         "run_id": run_id,
                         "dag_id": DAG_ID,
                         "dag_run_id": dag_run_id,
                         "input_path": staging["hdfs_path"],
                         "input_sha256": staging["sha256"],
                         "airflow_state": state,
-                        "bronze_path": f"lakehouse.default.bronze_{prefix}",
-                        "silver_path": f"lakehouse.default.silver_{prefix}",
-                        "gold_path": f"lakehouse.default.gold_{prefix}",
+                        "bronze_path": pipeline_result.get("bronze_table"),
+                        "silver_path": pipeline_result.get("silver_table"),
+                        "gold_path": pipeline_result.get("gold_table"),
                         "data_quality_report": quality_report,
+                        "duration_seconds": duration_seconds,
+                        "input_integrity_verified": True,
+                        "snapshot_verified": snapshot_verified,
+                        "snapshot_verification": snapshot_verification,
+                        "execution_log_reference": log_reference,
                     }
 
-                if state in ("failed", "canceled"):
-                    return {
-                        "status": "FAILED",
-                        "message": f"Airflow pipeline finished with state: {state}",
-                        "run_id": run_id,
-                        "dag_id": DAG_ID,
-                        "dag_run_id": dag_run_id,
-                        "input_path": staging["hdfs_path"],
-                        "airflow_state": state,
-                        "data_quality_report": quality_report,
-                    }
+                return {
+                    "status": "FAILED",
+                    "message": (f"Airflow pipeline finished with state: {state}"),
+                    "run_id": run_id,
+                    "dag_id": DAG_ID,
+                    "dag_run_id": dag_run_id,
+                    "input_path": staging["hdfs_path"],
+                    "airflow_state": state,
+                    "data_quality_report": quality_report,
+                    "duration_seconds": duration_seconds,
+                    "execution_log_reference": log_reference,
+                }
 
             time.sleep(poll_interval)
 

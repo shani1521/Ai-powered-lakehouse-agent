@@ -1,5 +1,4 @@
 from langgraph.graph import StateGraph, START, END
-
 from langgraph.checkpoint.memory import MemorySaver
 
 from agent.state import AgentState
@@ -7,8 +6,9 @@ from agent.state import AgentState
 from agent.nodes.inspection import inspection_node
 from agent.nodes.profiling import profiling_node
 from agent.nodes.quality import quality_node
-from agent.nodes.planner import planner_node
+from agent.nodes.interpretation import interpretation_node
 from agent.nodes.generator import generator_node
+from agent.nodes.planner import planner_node
 from agent.nodes.validation import validation_node
 from agent.nodes.approval import approval_node
 from agent.nodes.reporting import reporting_node
@@ -17,18 +17,14 @@ from agent.tools.airflow_executor import execute_via_airflow
 
 
 def check_error(state: AgentState) -> str:
-
     if state.get("error"):
         return "stop"
-
     return "continue"
 
 
 def check_approval(state: AgentState) -> str:
-
     if state.get("approval") is True:
         return "execute"
-
     return "stop"
 
 
@@ -50,12 +46,12 @@ def execution_node(state: AgentState) -> dict:
 
 
 def build_agent():
-
     graph = StateGraph(AgentState)
 
     graph.add_node("inspection", inspection_node)
     graph.add_node("profiling", profiling_node)
     graph.add_node("quality", quality_node)
+    graph.add_node("interpretation", interpretation_node)
     graph.add_node("generator", generator_node)
     graph.add_node("planner", planner_node)
     graph.add_node("validation", validation_node)
@@ -79,6 +75,12 @@ def build_agent():
 
     graph.add_conditional_edges(
         "quality",
+        check_error,
+        {"continue": "interpretation", "stop": END},
+    )
+
+    graph.add_conditional_edges(
+        "interpretation",
         check_error,
         {"continue": "generator", "stop": END},
     )
