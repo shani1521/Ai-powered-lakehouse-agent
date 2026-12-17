@@ -1,4 +1,4 @@
-# Lakehouse Agent
+# AI-Powered Lakehouse Agent
 
 An AI-assisted data engineering project that simplifies the creation and execution of data pipelines using a modern lakehouse architecture.
 
